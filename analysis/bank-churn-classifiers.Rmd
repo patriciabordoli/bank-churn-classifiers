@@ -1,0 +1,382 @@
+---
+title: "Bank customer churn: ten classifiers and a resampling leak"
+output:
+  github_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5, dpi = 150, dev.args = list(bg = "white"))
+```
+
+The goal is to predict which bank customers will leave (churn) and to compare ten classifiers, from naive Bayes and Bayesian network classifiers to boosting, under one evaluation protocol.
+
+The first version of this project balanced the classes (undersampling plus SMOTE) **before** splitting into train and test. Section 6 measures how much that inflated the results.
+
+# 0. Libraries
+
+```{r libraries}
+suppressPackageStartupMessages({
+  library(here)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(knitr)
+  library(caret)
+  library(pROC)
+  library(themis)      # SMOTE, used only to reproduce the leaky protocol
+  library(bnclassify)  # naive Bayes and TAN on discrete data
+  library(gbm)
+  library(xgboost)
+  library(randomForest)
+  library(ipred)       # bagged trees
+  library(kernlab)     # SVM
+  library(nnet)        # multilayer perceptron
+})
+
+fig_dir <- here("figures")
+dir.create(fig_dir, showWarnings = FALSE)
+save_fig <- function(plot, file, width = 8, height = 5) {
+  ggsave(file.path(fig_dir, file), plot, width = width, height = height, dpi = 150, bg = "white")
+}
+```
+
+# 1. Data
+
+`data/bank-churn.csv`: one row per customer, with ten predictors and the churn label (see `data/README.md`).
+
+```{r data}
+raw <- read.csv(here("data", "bank-churn.csv"))
+
+churn_df <- raw %>%
+  select(-customer_id) %>%
+  mutate(
+    country       = factor(country),
+    gender        = factor(gender),
+    credit_card   = factor(credit_card, levels = c(0, 1), labels = c("No", "Yes")),
+    active_member = factor(active_member, levels = c(0, 1), labels = c("No", "Yes")),
+    # positive class first: caret's twoClassSummary treats the first level as the event
+    churn         = factor(churn, levels = c(1, 0), labels = c("Churn", "Stay"))
+  )
+
+dim(churn_df)
+colSums(is.na(churn_df))
+```
+
+```{r churn-rate}
+churn_df %>% count(churn) %>% mutate(share = round(n / sum(n), 3)) %>% kable()
+```
+
+About one customer in four leaves. A model that always predicts "Stay" is right 75% of the time, so accuracy alone is a poor yardstick. The main metric below is the area under the ROC curve (AUC), which does not depend on a threshold.
+
+# 2. Exploration
+
+```{r eda-rates, fig.height = 6}
+rate_by <- function(var) {
+  churn_df %>%
+    group_by(level = as.character(.data[[var]])) %>%
+    summarise(churn_rate = mean(churn == "Churn"), n = n(), .groups = "drop") %>%
+    mutate(variable = var)
+}
+rates <- bind_rows(lapply(c("country", "gender", "active_member", "credit_card", "products_number"), rate_by))
+
+p_rates <- ggplot(rates, aes(level, churn_rate)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = paste0("n=", n)), vjust = -0.4, size = 3) +
+  facet_wrap(~ variable, scales = "free_x") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1.05)) +
+  labs(title = "Churn rate by customer group", x = NULL, y = "Churn rate") +
+  theme_minimal()
+p_rates
+```
+
+```{r eda-numeric, fig.height = 6}
+p_numeric <- churn_df %>%
+  select(churn, credit_score, age, tenure, balance, estimated_salary) %>%
+  pivot_longer(-churn) %>%
+  ggplot(aes(value, fill = churn)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~ name, scales = "free") +
+  scale_fill_manual(values = c(Churn = "darkorange", Stay = "steelblue")) +
+  labs(title = "Numeric predictors by outcome", x = NULL, y = NULL, fill = NULL) +
+  theme_minimal()
+p_numeric
+```
+
+```{r eda-figures, include = FALSE}
+save_fig(p_rates, "churn-rates.png", height = 6)
+```
+
+# 3. Train/test split
+
+The split comes first, on the raw data, stratified by the outcome. The test set keeps the real churn rate and is used only once, at the end. Scaling is learned inside each model's training folds (`preProcess`), and the folds are the same for every model, so the cross-validation results can be compared pair by pair.
+
+```{r split}
+set.seed(42)
+in_train <- createDataPartition(churn_df$churn, p = 0.8, list = FALSE)
+train <- churn_df[in_train, ]
+test  <- churn_df[-in_train, ]
+
+set.seed(42)
+folds <- createFolds(train$churn, k = 5, returnTrain = TRUE)
+
+ctrl <- trainControl(
+  method          = "cv",
+  index           = folds,
+  classProbs      = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+tibble(set = c("train", "test"), n = c(nrow(train), nrow(test)),
+       churn_rate = c(mean(train$churn == "Churn"), mean(test$churn == "Churn"))) %>%
+  kable(digits = 3)
+```
+
+Discrete version for the Bayesian network classifiers: numeric predictors are cut at quartiles computed on the training set only.
+
+```{r discretise}
+num_vars <- c("credit_score", "age", "tenure", "balance", "estimated_salary", "products_number")
+breaks <- lapply(train[num_vars], function(x) unique(quantile(x, c(0, 0.25, 0.5, 0.75, 1))))
+
+discretise <- function(df) {
+  for (v in num_vars) {
+    b <- breaks[[v]]
+    b[1] <- -Inf; b[length(b)] <- Inf
+    df[[v]] <- cut(df[[v]], breaks = b, include.lowest = TRUE)
+  }
+  df
+}
+train_dis <- discretise(train)
+test_dis  <- discretise(test)
+sapply(train_dis[num_vars], nlevels)
+```
+
+# 4. Models
+
+```{r fit-helper}
+fit <- function(method, data = train, ...) {
+  set.seed(42)
+  train(churn ~ ., data = data, method = method, metric = "ROC", trControl = ctrl, ...)
+}
+```
+
+**Baseline and Bayesian classifiers**
+
+```{r models-bayes}
+m_glm <- fit("glm", family = "binomial", preProcess = c("center", "scale"))
+
+m_nb  <- train(x = train_dis[, setdiff(names(train_dis), "churn")], y = train_dis$churn,
+               method = "nbDiscrete", metric = "ROC", trControl = ctrl,
+               tuneGrid = expand.grid(smooth = c(0, 1, 5, 10)))
+
+m_tan <- train(x = train_dis[, setdiff(names(train_dis), "churn")], y = train_dis$churn,
+               method = "tan", metric = "ROC", trControl = ctrl,
+               tuneGrid = expand.grid(score = c("loglik", "bic", "aic"), smooth = c(0, 1, 5, 10)))
+```
+
+**Tree ensembles**
+
+```{r models-trees}
+m_bag <- fit("treebag", nbagg = 100)
+m_rf  <- fit("rf", ntree = 500, tuneGrid = expand.grid(mtry = 2:6))
+m_gbm <- fit("gbm", verbose = FALSE,
+             tuneGrid = expand.grid(n.trees = seq(50, 400, by = 50), interaction.depth = 1:4,
+                                    shrinkage = 0.05, n.minobsinnode = 10))
+m_xgb <- fit("xgbTree", verbosity = 0,
+             tuneGrid = expand.grid(nrounds = c(100, 200, 400), eta = c(0.03, 0.1),
+                                    max_depth = c(2, 3, 4), gamma = 0, colsample_bytree = 0.8,
+                                    min_child_weight = 1, subsample = 0.8))
+```
+
+**Kernel, neural and neighbourhood methods**
+
+```{r models-other}
+m_svm  <- fit("svmRadial", preProcess = c("center", "scale"), tuneLength = 6)
+m_mlp  <- fit("nnet", preProcess = c("center", "scale"), trace = FALSE, maxit = 300,
+              tuneGrid = expand.grid(size = c(2, 4, 8), decay = c(0.01, 0.1, 0.5)))
+m_knn  <- fit("knn", preProcess = c("center", "scale"), tuneGrid = expand.grid(k = seq(5, 51, by = 2)))
+```
+
+# 5. Results
+
+## 5.1 Cross-validation
+
+All ten models were tuned on the same five folds, so their fold-by-fold AUCs can be compared directly.
+
+```{r cv-compare, fig.height = 5}
+models <- list(GBM = m_gbm, XGBoost = m_xgb, `Random forest` = m_rf, Bagging = m_bag,
+               SVM = m_svm, MLP = m_mlp, KNN = m_knn, `Logistic regression` = m_glm,
+               `Naive Bayes` = m_nb, TAN = m_tan)
+cv <- resamples(models)
+
+cv_long <- cv$values %>%
+  select(Resample, ends_with("~ROC")) %>%
+  pivot_longer(-Resample, names_to = "model", values_to = "auc") %>%
+  mutate(model = sub("~ROC", "", model))
+
+p_cv <- cv_long %>%
+  mutate(model = reorder(model, auc, FUN = mean)) %>%
+  ggplot(aes(auc, model)) +
+  geom_point(alpha = 0.4, colour = "grey40") +
+  stat_summary(fun = mean, geom = "point", size = 3, colour = "steelblue") +
+  labs(title = "Cross-validated AUC (5 folds; blue = mean)", x = "AUC", y = NULL) +
+  theme_minimal()
+p_cv
+```
+
+## 5.2 Test set
+
+Each model predicts the untouched test set (the discrete version for naive Bayes and TAN).
+
+```{r test-metrics, results = "asis"}
+test_data_for <- function(name) if (name %in% c("Naive Bayes", "TAN")) test_dis else test
+
+test_probs <- lapply(names(models), function(nm) {
+  predict(models[[nm]], newdata = test_data_for(nm), type = "prob")$Churn
+})
+names(test_probs) <- names(models)
+
+metrics <- bind_rows(lapply(names(models), function(nm) {
+  p    <- test_probs[[nm]]
+  pred <- factor(ifelse(p >= 0.5, "Churn", "Stay"), levels = c("Churn", "Stay"))
+  cm   <- confusionMatrix(pred, test$churn, positive = "Churn")
+  tibble(
+    Model         = nm,
+    `CV AUC`      = mean(cv$values[[paste0(nm, "~ROC")]]),
+    `Test AUC`    = as.numeric(auc(roc(test$churn, p, levels = c("Stay", "Churn"), direction = "<", quiet = TRUE))),
+    Accuracy      = cm$overall[["Accuracy"]],
+    Kappa         = cm$overall[["Kappa"]],
+    Sensitivity   = cm$byClass[["Sensitivity"]],
+    Specificity   = cm$byClass[["Specificity"]]
+  )
+})) %>% arrange(desc(`Test AUC`))
+
+cat(kable(metrics, digits = 3), sep = "\n")
+```
+
+Sensitivity is the share of real churners the model catches with the default 0.5 threshold. It is low for most models because churners are the minority class.
+
+```{r roc-top, fig.height = 5.5}
+top3 <- metrics$Model[1:3]
+roc_df <- bind_rows(lapply(c(top3, "Logistic regression"), function(nm) {
+  r <- roc(test$churn, test_probs[[nm]], levels = c("Stay", "Churn"), direction = "<", quiet = TRUE)
+  tibble(model = sprintf("%s (AUC %.3f)", nm, as.numeric(auc(r))),
+         fpr = 1 - r$specificities, tpr = r$sensitivities)
+}))
+
+p_roc <- ggplot(roc_df, aes(fpr, tpr, colour = model)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_path(linewidth = 0.9) +
+  coord_equal() +
+  labs(title = "ROC curves on the test set", x = "False positive rate", y = "True positive rate", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+p_roc
+```
+
+## 5.3 Choosing a threshold
+
+A retention campaign cares more about finding churners than about overall accuracy. For the best model, the threshold is chosen on its out-of-fold training predictions (Youden's J, which balances sensitivity and specificity) and then applied to the test set.
+
+```{r threshold, results = "asis"}
+best_name <- metrics$Model[1]
+best <- models[[best_name]]
+oof <- best$pred
+for (p in names(best$bestTune)) oof <- oof[oof[[p]] == best$bestTune[[p]], ]
+
+roc_oof <- roc(oof$obs, oof$Churn, levels = c("Stay", "Churn"), direction = "<", quiet = TRUE)
+thr <- as.numeric(coords(roc_oof, "best", best.method = "youden", ret = "threshold")[1, 1])
+
+cm_at <- function(t) {
+  pred <- factor(ifelse(test_probs[[best_name]] >= t, "Churn", "Stay"), levels = c("Churn", "Stay"))
+  confusionMatrix(pred, test$churn, positive = "Churn")
+}
+thr_table <- bind_rows(lapply(c(0.5, thr), function(t) {
+  cm <- cm_at(t)
+  tibble(Threshold = round(t, 3), Accuracy = cm$overall[["Accuracy"]],
+         Sensitivity = cm$byClass[["Sensitivity"]], Specificity = cm$byClass[["Specificity"]],
+         Precision = cm$byClass[["Precision"]])
+}))
+cat("Best model:", best_name, "\n\n")
+cat(kable(thr_table, digits = 3), sep = "\n")
+```
+
+```{r importance, fig.height = 4.5}
+imp <- varImp(m_gbm)$importance %>%
+  tibble::rownames_to_column("variable") %>%
+  arrange(desc(Overall))
+
+p_imp <- ggplot(imp, aes(Overall, reorder(variable, Overall))) +
+  geom_col(fill = "steelblue") +
+  labs(title = "GBM variable importance", x = "Relative importance", y = NULL) +
+  theme_minimal()
+p_imp
+```
+
+# 6. The resampling leak
+
+The original analysis did this, in order: undersample the customers who stay to 1,400, create synthetic churners with SMOTE up to 1,400, **then** split 80/20. That has two effects:
+
+1. SMOTE builds each synthetic churner by interpolating between real churners. When the split happens afterwards, a test point can be a near-copy of training points.
+2. The test set is 50% churners instead of 25%, so accuracy and kappa describe a population the bank does not have.
+
+To measure the effect, the same GBM grid is trained with the leaky protocol and with the protocol above.
+
+```{r leak}
+set.seed(42)
+# all predictors as numbers, as SMOTE needs
+full_num <- data.frame(model.matrix(churn ~ . - 1, data = churn_df), churn = churn_df$churn)
+names(full_num) <- make.names(names(full_num))
+
+stay_idx   <- which(full_num$churn == "Stay")
+churn_idx  <- which(full_num$churn == "Churn")
+undersampled <- full_num[c(churn_idx, sample(stay_idx, 1400)), ]
+balanced <- smote(undersampled, var = "churn", over_ratio = 1)
+table(balanced$churn)
+
+set.seed(42)
+in_train_leak <- createDataPartition(balanced$churn, p = 0.8, list = FALSE)
+train_leak <- balanced[in_train_leak, ]
+test_leak  <- balanced[-in_train_leak, ]
+
+set.seed(42)
+ctrl_leak <- trainControl(method = "cv", number = 5, classProbs = TRUE, summaryFunction = twoClassSummary)
+m_gbm_leak <- train(churn ~ ., data = train_leak, method = "gbm", metric = "ROC", trControl = ctrl_leak,
+                    verbose = FALSE, tuneGrid = m_gbm$results[, names(m_gbm$bestTune)] %>% distinct())
+
+p_leak <- predict(m_gbm_leak, test_leak, type = "prob")$Churn
+cm_leak <- confusionMatrix(factor(ifelse(p_leak >= 0.5, "Churn", "Stay"), levels = c("Churn", "Stay")),
+                           test_leak$churn, positive = "Churn")
+```
+
+```{r leak-table, results = "asis"}
+gbm_row <- metrics %>% filter(Model == "GBM")
+leak_table <- tibble(
+  Protocol      = c("Balance, then split (original)", "Split first, real proportions (this report)"),
+  `Test AUC`    = c(as.numeric(auc(roc(test_leak$churn, p_leak, levels = c("Stay", "Churn"), direction = "<", quiet = TRUE))),
+                    gbm_row$`Test AUC`),
+  Accuracy      = c(cm_leak$overall[["Accuracy"]], gbm_row$Accuracy),
+  Kappa         = c(cm_leak$overall[["Kappa"]], gbm_row$Kappa),
+  `Churn share in test` = c(mean(test_leak$churn == "Churn"), mean(test$churn == "Churn"))
+)
+cat(kable(leak_table, digits = 3), sep = "\n")
+```
+
+# 7. Figures for the README
+
+```{r save-figures}
+save_fig(p_cv, "cv-auc.png")
+save_fig(p_roc, "roc-top3.png", width = 7, height = 7)
+save_fig(p_imp, "gbm-importance.png", height = 4.5)
+```
+
+# 8. Session info
+
+```{r session}
+sessionInfo()
+```
