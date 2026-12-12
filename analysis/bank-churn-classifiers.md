@@ -270,6 +270,18 @@ cv_long <- cv$values %>%
   pivot_longer(-Resample, names_to = "model", values_to = "auc") %>%
   mutate(model = sub("~ROC", "", model))
 
+# folds where a model could not produce class probabilities (kernlab's SVM occasionally fails here)
+cv_long %>% group_by(model) %>% summarise(failed_folds = sum(is.na(auc))) %>% filter(failed_folds > 0)
+```
+
+    ## # A tibble: 1 × 2
+    ##   model failed_folds
+    ##   <chr>        <int>
+    ## 1 SVM              1
+
+``` r
+cv_long <- filter(cv_long, !is.na(auc))
+
 p_cv <- cv_long %>%
   mutate(model = reorder(model, auc, FUN = mean)) %>%
   ggplot(aes(auc, model)) +
@@ -301,7 +313,7 @@ metrics <- bind_rows(lapply(names(models), function(nm) {
   cm   <- confusionMatrix(pred, test$churn, positive = "Churn")
   tibble(
     Model         = nm,
-    `CV AUC`      = mean(cv$values[[paste0(nm, "~ROC")]]),
+    `CV AUC`      = mean(cv$values[[paste0(nm, "~ROC")]], na.rm = TRUE),
     `Test AUC`    = as.numeric(auc(roc(test$churn, p, levels = c("Stay", "Churn"), direction = "<", quiet = TRUE))),
     Accuracy      = cm$overall[["Accuracy"]],
     Kappa         = cm$overall[["Kappa"]],
@@ -320,7 +332,7 @@ cat(kable(metrics, digits = 3), sep = "\n")
 | MLP                 |  0.858 |    0.859 |    0.828 | 0.482 |       0.494 |       0.937 |
 | Random forest       |  0.854 |    0.852 |    0.835 | 0.470 |       0.424 |       0.969 |
 | Bagging             |  0.840 |    0.840 |    0.828 | 0.496 |       0.531 |       0.925 |
-| SVM                 |     NA |    0.830 |    0.823 | 0.451 |       0.445 |       0.947 |
+| SVM                 |  0.836 |    0.830 |    0.823 | 0.451 |       0.445 |       0.947 |
 | TAN                 |  0.815 |    0.815 |    0.822 | 0.431 |       0.404 |       0.959 |
 | Naive Bayes         |  0.805 |    0.808 |    0.815 | 0.424 |       0.424 |       0.943 |
 | KNN                 |  0.807 |    0.807 |    0.789 | 0.279 |       0.257 |       0.963 |
@@ -515,23 +527,24 @@ sessionInfo()
     ##  [7] digest_0.6.39       rpart_4.1.27        timechange_0.4.0   
     ## [10] lifecycle_1.0.5     yardstick_1.5.0     survival_3.8-6     
     ## [13] magrittr_2.0.5      compiler_4.6.1      rlang_1.3.0        
-    ## [16] tools_4.6.1         yaml_2.3.12         data.table_1.18.6.1
-    ## [19] labeling_0.4.3      plyr_1.8.9          RColorBrewer_1.1-3 
-    ## [22] withr_3.0.3         purrr_1.2.2         grid_4.6.1         
-    ## [25] stats4_4.6.1        e1071_1.7-17        future_1.83.0      
-    ## [28] globals_0.20.0      scales_1.4.0        iterators_1.0.14   
-    ## [31] MASS_7.3-65         cli_3.6.6           rmarkdown_2.32     
-    ## [34] ragg_1.5.2          generics_0.1.4      otel_0.2.0         
-    ## [37] rstudioapi_0.19.0   future.apply_1.21.0 reshape2_1.4.5     
-    ## [40] proxy_0.4-29        stringr_1.6.0       splines_4.6.1      
-    ## [43] assertthat_0.2.1    parallel_4.6.1      matrixStats_1.5.0  
-    ## [46] vctrs_0.7.3         hardhat_1.4.4       Matrix_1.7-5       
-    ## [49] jsonlite_2.0.0      listenv_1.1.0       systemfonts_1.3.6  
-    ## [52] foreach_1.5.2       gower_1.0.2         glue_1.8.1         
-    ## [55] parallelly_1.50.0   codetools_0.2-20    lubridate_1.9.5    
-    ## [58] stringi_1.8.9       gtable_0.3.6        ROSE_0.0-4         
-    ## [61] tibble_3.3.1        pillar_1.11.1       htmltools_0.5.9    
-    ## [64] entropy_1.3.2       lava_1.11           R6_2.6.1           
-    ## [67] textshaping_1.1.0   rprojroot_2.1.1     evaluate_1.0.5     
-    ## [70] class_7.3-23        Rcpp_1.1.2          nlme_3.1-169       
-    ## [73] prodlim_2026.03.11  xfun_0.62           pkgconfig_2.0.3
+    ## [16] tools_4.6.1         utf8_1.2.6          yaml_2.3.12        
+    ## [19] data.table_1.18.6.1 labeling_0.4.3      plyr_1.8.9         
+    ## [22] RColorBrewer_1.1-3  withr_3.0.3         purrr_1.2.2        
+    ## [25] grid_4.6.1          stats4_4.6.1        e1071_1.7-17       
+    ## [28] future_1.83.0       globals_0.20.0      scales_1.4.0       
+    ## [31] iterators_1.0.14    MASS_7.3-65         cli_3.6.6          
+    ## [34] rmarkdown_2.32      ragg_1.5.2          generics_0.1.4     
+    ## [37] otel_0.2.0          rstudioapi_0.19.0   future.apply_1.21.0
+    ## [40] reshape2_1.4.5      proxy_0.4-29        stringr_1.6.0      
+    ## [43] splines_4.6.1       assertthat_0.2.1    parallel_4.6.1     
+    ## [46] matrixStats_1.5.0   vctrs_0.7.3         hardhat_1.4.4      
+    ## [49] Matrix_1.7-5        jsonlite_2.0.0      listenv_1.1.0      
+    ## [52] systemfonts_1.3.6   foreach_1.5.2       gower_1.0.2        
+    ## [55] glue_1.8.1          parallelly_1.50.0   codetools_0.2-20   
+    ## [58] lubridate_1.9.5     stringi_1.8.9       gtable_0.3.6       
+    ## [61] ROSE_0.0-4          tibble_3.3.1        pillar_1.11.1      
+    ## [64] htmltools_0.5.9     entropy_1.3.2       lava_1.11          
+    ## [67] R6_2.6.1            textshaping_1.1.0   rprojroot_2.1.1    
+    ## [70] evaluate_1.0.5      class_7.3-23        Rcpp_1.1.2         
+    ## [73] nlme_3.1-169        prodlim_2026.03.11  xfun_0.62          
+    ## [76] pkgconfig_2.0.3

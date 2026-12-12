@@ -219,6 +219,10 @@ cv_long <- cv$values %>%
   pivot_longer(-Resample, names_to = "model", values_to = "auc") %>%
   mutate(model = sub("~ROC", "", model))
 
+# folds where a model could not produce class probabilities (kernlab's SVM occasionally fails here)
+cv_long %>% group_by(model) %>% summarise(failed_folds = sum(is.na(auc))) %>% filter(failed_folds > 0)
+cv_long <- filter(cv_long, !is.na(auc))
+
 p_cv <- cv_long %>%
   mutate(model = reorder(model, auc, FUN = mean)) %>%
   ggplot(aes(auc, model)) +
@@ -247,7 +251,7 @@ metrics <- bind_rows(lapply(names(models), function(nm) {
   cm   <- confusionMatrix(pred, test$churn, positive = "Churn")
   tibble(
     Model         = nm,
-    `CV AUC`      = mean(cv$values[[paste0(nm, "~ROC")]]),
+    `CV AUC`      = mean(cv$values[[paste0(nm, "~ROC")]], na.rm = TRUE),
     `Test AUC`    = as.numeric(auc(roc(test$churn, p, levels = c("Stay", "Churn"), direction = "<", quiet = TRUE))),
     Accuracy      = cm$overall[["Accuracy"]],
     Kappa         = cm$overall[["Kappa"]],
