@@ -2,7 +2,7 @@
 
 Which bank customers are about to leave? Ten classifiers, from naive Bayes and Bayesian network classifiers to gradient boosting, compared under one protocol: same train/test split, same cross-validation folds, AUC as the main metric. The analysis also measures how much the first version of this project overstated its results by balancing the classes before splitting.
 
-**Key result:** TODO
+**Key result:** XGBoost ranks customers best, with a **test AUC of 0.868**, just ahead of GBM (0.862) and a small neural network (0.859). The Bayesian network classifiers trail at about 0.81, and logistic regression at 0.76. With a threshold picked on the training data, the model catches **79% of churners** instead of 50%.
 
 ![ROC curves of the top models](figures/roc-top3.png)
 
@@ -34,9 +34,35 @@ Customers with three or four products almost all leave, as do a third of inactiv
 
 ## Results
 
-TODO: results table
+Test set (996 customers, 24.6% churners), default threshold of 0.5:
 
-TODO: threshold
+| Model | Test AUC | Accuracy | Kappa | Sensitivity | Specificity |
+| --- | --- | --- | --- | --- | --- |
+| **XGBoost** | **0.868** | 0.842 | 0.517 | 0.502 | 0.953 |
+| GBM | 0.862 | 0.837 | 0.503 | 0.494 | 0.949 |
+| Multilayer perceptron | 0.859 | 0.828 | 0.482 | 0.494 | 0.937 |
+| Random Forest | 0.852 | 0.835 | 0.470 | 0.424 | 0.969 |
+| Bagging | 0.840 | 0.828 | 0.496 | 0.531 | 0.925 |
+| SVM | 0.830 | 0.823 | 0.451 | 0.445 | 0.947 |
+| TAN | 0.815 | 0.822 | 0.431 | 0.404 | 0.959 |
+| Naive Bayes | 0.808 | 0.815 | 0.424 | 0.424 | 0.943 |
+| KNN | 0.807 | 0.789 | 0.279 | 0.257 | 0.963 |
+| Logistic regression | 0.759 | 0.773 | 0.248 | 0.261 | 0.940 |
+
+- Cross-validated and test AUC agree within about 0.005 for every model, so the ranking is stable.
+- Boosting, the neural network and Random Forest form a top group within 0.016 AUC of each other. TAN improves slightly on naive Bayes by modelling dependencies between predictors.
+- At 0.5, even the best model finds only half of the churners, because they are the minority class.
+
+**Choosing a threshold for XGBoost** (picked on out-of-fold training predictions with Youden's J, then applied to the test set):
+
+| Threshold | Accuracy | Sensitivity | Specificity | Precision |
+| --- | --- | --- | --- | --- |
+| 0.50 | 0.842 | 0.502 | 0.953 | 0.778 |
+| 0.22 | 0.787 | 0.788 | 0.787 | 0.547 |
+
+Lowering the threshold to 0.22 catches 79% of churners; about half of the customers it flags would actually leave.
+
+Age and number of products drive the GBM's predictions most, followed by activity, balance and country.
 
 ![Cross-validated AUC by model](figures/cv-auc.png)
 
@@ -44,7 +70,14 @@ TODO: threshold
 
 The original version undersampled the customers who stayed, created synthetic churners with SMOTE, and only then split the data into train and test. SMOTE builds each synthetic churner by interpolating between real ones, so test points could be near-copies of training points, and the test set was 50% churners instead of 25%.
 
-TODO: leak table
+The same GBM, trained under both protocols:
+
+| Protocol | Test AUC | Accuracy | Kappa | Churners in test |
+| --- | --- | --- | --- | --- |
+| Balance, then split (original) | 0.876 | 0.791 | 0.582 | 50% |
+| Split first, real proportions | 0.862 | 0.837 | 0.503 | 24.6% |
+
+Here the leak inflated AUC only slightly (+0.014). The bigger problem was the test set itself: the original accuracy and kappa described a population with twice as many churners as the bank has, so they could not be compared with any real-world baseline.
 
 ## Stack
 
